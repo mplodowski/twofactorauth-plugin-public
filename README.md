@@ -1,6 +1,6 @@
 # Two-Factor Authentication plugin
 
-Plugin adds Time-based One-Time Password (TOTP) two-factor authentication to the OctoberCMS backend.
+Plugin adds Time-based One-Time Password (TOTP) two-factor authentication to the October CMS backend.
 Protect administrator accounts with authenticator apps, single-use recovery codes, and trusted devices.
 
 ## Features
@@ -10,7 +10,7 @@ Protect administrator accounts with authenticator apps, single-use recovery code
 * Encrypted secret storage (Laravel `Crypt`) and hashed, single-use recovery codes
 * Trusted devices — let users skip 2FA on recognized browsers for a configurable number of days
 * Per-user and per-IP rate limiting of verification attempts to prevent brute-force
-* Replay protection — a successfully used TOTP code cannot be reused within the validation window
+* Replay protection — a TOTP code accepted anywhere (sign-in, enrolment, My Account) cannot be reused within the validation window
 * Force-enable 2FA for super users or for every backend user on next login
 * Admin override — super users can disable 2FA for any account when a user loses access
 * My Account integration — enable, disable, rotate recovery codes from the user profile
@@ -84,8 +84,7 @@ Any TOTP-compatible app works. Recommended:
 ## Settings
 
 Plugin settings are available at **Settings → System → Two-Factor Authentication** and grouped in five tabs. Every
-option ships with a sensible default pulled from the config file; once you save the settings page, the saved values
-take over.
+option ships with a sensible default.
 
 ### General
 
@@ -99,14 +98,19 @@ take over.
 - **Require 2FA for all users** — forces every backend user to set up 2FA on next login.
 - **Pending login TTL (seconds)** — how long a user has to complete the verification step after entering their
   password. Default: `600` (10 minutes).
-- **Verification window** — number of 30-second TOTP cycles accepted in either direction. Default: `1` (±30s). Increase
-  only if users see "code expired" errors — make sure your server clock is NTP-synced first. The package itself ships
-  with a default of `4` (±2 minutes); we use a tighter window so a captured code expires quickly.
+- **Verification window** — number of 30-second TOTP cycles accepted in either direction. Default: `1` (±30s), which
+  matches the default of the underlying `pragmarx/google2fa` library. Increase only if users see "code expired"
+  errors — make sure your server clock is NTP-synced first, because every extra step widens the window in which a
+  captured code still works.
 
 When enforcement is enabled, users without 2FA configured are walked through enrolment after entering their password
-and cannot reach the backend until setup is complete. Closing the browser mid-enrolment does not bypass the check —
-the next login redirects them through the same flow. Enrolment is only considered done once the user acknowledges
-their recovery codes on the final screen, which is also when their first backend session is opened.
+and cannot reach the backend until setup is complete. Closing the browser before the QR code is confirmed does not
+bypass the check — the next login starts enrolment again. Once the code is confirmed the secret is stored, so a user
+who closes the browser on the recovery-codes screen is enrolled but has no saved codes: the next login goes straight
+to the verification screen, and they should generate a fresh set from **My Account → Two-Factor Authentication →
+Manage recovery codes**. The first backend session is only opened once the codes screen is acknowledged.
+
+Enforcement applies at the next sign-in. Sessions that are already open are not interrupted.
 
 ### Trusted devices
 
@@ -114,10 +118,16 @@ their recovery codes on the final screen, which is also when their first backend
 - **Trusted device lifetime (days)** — how long a trusted device is remembered. Default: `30`.
 - **Trusted device cookie name** — cookie name used to remember trusted devices. Default: `oc_tfa_trust`.
 
-When a user checks **Trust this device** on the verification screen, a signed, secure, HTTP-only cookie is issued
-(HTTPS required). On subsequent logins from the same browser the 2FA prompt is skipped until the cookie expires or
-the user disables 2FA. Each trusted device is also recorded in the database and can be reviewed or revoked
-individually from **My Account → Two-Factor Authentication**.
+When a user checks **Trust this device** on the verification screen, an encrypted, `Secure`, `HttpOnly`,
+`SameSite=Lax` cookie is issued. The `Secure` flag is not configurable, so **trusted devices only work over HTTPS** —
+the checkbox is hidden when the backend is served over plain HTTP, and a request that still asks for it shows a
+warning instead of recording a device the browser could never present.
+
+On subsequent logins from the same browser the 2FA prompt is skipped until the cookie expires or the user disables
+2FA. Each trusted device is also recorded in the database and can be reviewed or revoked individually from
+**My Account → Two-Factor Authentication**. Each user gets their own cookie (`<name>_<user id>`), so several accounts
+can trust the same shared browser at once; a cookie issued by an earlier release under the shared name keeps working
+and is moved to the per-user name on first use.
 
 ### Recovery codes
 
@@ -138,7 +148,9 @@ Recovery codes are single-use fallback codes shown once during 2FA setup. They a
 if their authenticator device is unavailable.
 
 Codes are rendered as two chunks separated by a dash (e.g. `WP3DY-TNQBG`) and can be regenerated from
-**My Account → Two-Factor Authentication → Manage recovery codes**. Regenerating invalidates all previous codes and the
+**My Account → Two-Factor Authentication → Manage recovery codes** after confirming with a fresh authenticator code
+(or the account password, in a session opened with a recovery code — see *Emergency access* below). Regenerating
+invalidates all previous codes and the
 freshly generated set is shown in place inside the popup, with a `.txt` download button — they will not be displayed
 again.
 
@@ -158,13 +170,78 @@ The user will be prompted to configure 2FA again on next login if enforcement is
 
 ## Rate limiting
 
-Verification attempts (both TOTP codes and recovery codes) are rate-limited per IP and per user to prevent brute-force
-once a password is known. Two counters run independently:
+Verification attempts — TOTP codes and recovery codes at sign-in, and the code-or-password confirmation when disabling
+2FA or regenerating codes from My Account — are rate-limited per IP and per user to prevent brute-force once a password
+is known. Two counters run independently:
 
-- Per-IP: `5` attempts within `300` seconds by default
-- Per-user: `20` attempts within `3600` seconds by default
+- Per user and IP: `5` failed attempts within `300` seconds by default, so a single browser is locked out quickly
+- Per user, across all IPs: `20` failed attempts within `3600` seconds by default, which caps a distributed attack on
+  one account
+
+Neither counter limits one IP address across *different* accounts.
 
 A successful verification resets both counters. All four values are configurable in **Settings → Rate limiting**.
+
+## Requirements
+
+- October CMS 4.x
+- PHP 8.2 or higher
+- The **GD** PHP extension (`ext-gd`), used to render the enrolment QR code
+
+## A note on APP_KEY
+
+TOTP secrets are encrypted with the Laravel `APP_KEY`. Changing that key — or restoring the database into an
+environment with a different key — makes every stored secret unreadable and 2FA sign-in fails with a decryption error.
+
+Recovery codes are hashed rather than encrypted, so they keep working: use the **Don't have your phone? Use a recovery
+code** link to sign in. Disabling 2FA from **My Account** also needs a working code, so have another super user use
+**Force disable for this user**, or run `php artisan tfa:disable <login>` (see *Emergency access*), then enrol again.
+
+Never rotate `APP_KEY` on a site with enrolled administrators without disabling 2FA for every account first
+(`php artisan tfa:disable --all`).
+
+## Emergency access
+
+If the last super user loses both their authenticator and their recovery codes, 2FA can be cleared from the command
+line without a second super user:
+
+```bash
+php artisan tfa:disable admin          # login or e-mail address
+php artisan tfa:disable --all          # every enrolled user, e.g. before rotating APP_KEY
+php artisan tfa:disable admin --force  # skip the confirmation prompt (deploy scripts)
+```
+
+The command clears the secret, the recovery codes and the replay marker, removes the user's trusted devices, and
+reports what it did. Soft-deleted users are included, and `--all` also picks up accounts that only have leftover
+recovery codes or trusted devices. Without a terminal (`--no-interaction`, cron, deploy hooks) it refuses to run
+unless `--force` is given, so it never silently skips the prompt. The user can then sign in with their password alone
+and enrol again (immediately, if enrolment is enforced).
+
+A user who still has a recovery code does not need this: in a session opened with a recovery code, **Disable** and
+**Manage recovery codes** accept the account password in place of an authenticator code, so the device can be replaced
+without an override. In every other session — including one opened by a trusted device — only a fresh authenticator
+code is accepted.
+
+If even the console is out of reach, the same result by hand (back the database up first):
+
+```sql
+UPDATE backend_users
+   SET tfa_secret = NULL,
+       tfa_enabled_at = NULL,
+       tfa_recovery_codes = NULL,
+       tfa_last_otp_ts = NULL
+ WHERE login = 'admin';
+
+DELETE FROM backend_user_trusted_devices
+ WHERE user_id = (SELECT id FROM backend_users WHERE login = 'admin');
+```
+
+## Scheduler
+
+Expired trusted-device records are removed by a daily scheduled job. It only runs if October's scheduler is running
+(`php artisan schedule:run` every minute, which Laravel Forge configures by default). Without it, expired rows stay in
+`backend_user_trusted_devices`; they are still refused at sign-in, so this is housekeeping rather than a security
+issue.
 
 ## Permissions
 
@@ -179,4 +256,33 @@ The plugin hooks into standard October backend events:
 - `backend.page.beforeDisplay` — intercepts the sign-in form to route users through 2FA when required.
 - `backend.form.extendFields` — adds the **Two-Factor Authentication** tab to backend user profiles.
 
-No custom events are fired at this time.
+It also fires its own events, so another plugin or the project can send a mail, write an audit entry or react to a
+lockout. Every payload starts with the `Backend\Models\User` concerned. The names are available as constants on
+`Renatio\TwoFactorAuth\Classes\Events`.
+
+| Event | Fired when | Payload |
+|---|---|---|
+| `renatio.tfa.enabled` | a user confirms enrolment | `$user` |
+| `renatio.tfa.disabled` | 2FA is switched off in My Account, by a super user, or by `tfa:disable` | `$user`, `$actor` — the user who did it, `null` from the console |
+| `renatio.tfa.verified` | a second factor is accepted, or the step-up in My Account passes | `$user`, `$method` — `totp`, `recovery`, `trusted_device` or `password` |
+| `renatio.tfa.failed` | a code or step-up password is rejected | `$user`, `$method` — `totp`, `recovery` or `password` |
+| `renatio.tfa.lockedOut` | a failed attempt exhausts the rate limit | `$user`, `$ip` |
+| `renatio.tfa.recoveryCodesRotated` | recovery codes are rotated in My Account; the initial set is covered by `enabled` | `$user` |
+| `renatio.tfa.recoveryCodeUsed` | a recovery code is consumed | `$user`, `$remaining` — codes left |
+| `renatio.tfa.deviceTrusted` | a browser is remembered for the first time | `$user`, `$device` — the `TrustedDevice` model |
+| `renatio.tfa.deviceForgotten` | a trusted device is removed, one event per device | `$user`, `$device` |
+
+`password` appears only for the step-up in My Account after a recovery-code sign-in; it is never a second factor at
+sign-in. Events fire after the plugin has finished its own work, so a listener that throws aborts the request like
+any other error but cannot leave 2FA half-configured or an attempt uncounted. Listen in your plugin's `boot()`:
+
+```php
+use Backend\Models\User;
+use Renatio\TwoFactorAuth\Classes\Events;
+
+Event::listen(Events::LOCKED_OUT, function (User $user, ?string $ip): void {
+    Mail::send('acme.audit::mail.tfa_lockout', ['user' => $user, 'ip' => $ip], function ($message) use ($user) {
+        $message->to($user->email);
+    });
+});
+```
